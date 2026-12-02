@@ -1,0 +1,173 @@
+name: Compile libreVC (native, all libs)
+
+# Собирает ВСЕ нативные библиотеки из исходников под Android (NDK):
+#   libSDL2.so, libopenal.so, libmpg123.so  +  libreVC.so (сам движок, librw — сабмодуль)
+# и кладёт их в готовую структуру jniLibs/<abi>/ для android/launcher/app/jniLibs
+
+on:
+  push:
+    branches: [ "miami" ]
+    paths:
+      - 'src/**'
+      - 'vendor/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - '.github/workflows/compilelibrevc.yml'
+  pull_request:
+    branches: [ "miami" ]
+    paths:
+      - 'src/**'
+      - 'vendor/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 27.2.12479018
+  ANDROID_API: 24
+  SDL2_VERSION: 2.32.10
+  OPENAL_VERSION: 1.23.1
+  MPG123_VERSION: 1.32.10
+
+jobs:
+  compile-librevc:
+    name: libreVC ${{ matrix.abi }} (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [ armeabi-v7a, arm64-v8a ]
+        variant: [ debug, release ]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Install Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Set paths
+        run: |
+          echo "DEPS=${{ github.workspace }}/_deps/${{ matrix.abi }}" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$ANDROID_HOME/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake" >> "$GITHUB_ENV"
+
+      # ---------------------------------------------------------------- deps (cached)
+      - name: Cache third-party libs
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: _deps/${{ matrix.abi }}
+          key: deps-${{ matrix.abi }}-ndk${{ env.NDK_VERSION }}-sdl${{ env.SDL2_VERSION }}-al${{ env.OPENAL_VERSION }}-mpg${{ env.MPG123_VERSION }}
+
+      - name: Build SDL2
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "release-${SDL2_VERSION}" https://github.com/libsdl-org/SDL.git _src/SDL
+          cmake -S _src/SDL -B _build/sdl2 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-${ANDROID_API} \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$DEPS" \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build _build/sdl2
+          cmake --install _build/sdl2
+
+      - name: Build OpenAL Soft
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "${OPENAL_VERSION}" https://github.com/kcat/openal-soft.git _src/openal
+          cmake -S _src/openal -B _build/openal -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-${ANDROID_API} \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$DEPS" \
+            -DLIBTYPE=SHARED -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF -DALSOFT_TESTS=OFF \
+            -DALSOFT_INSTALL_CONFIG=OFF -DALSOFT_INSTALL_HRTF_DATA=OFF -DALSOFT_INSTALL_AMBDEC_PRESETS=OFF \
+            -DALSOFT_INSTALL_EXAMPLES=OFF -DALSOFT_INSTALL_UTILS=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build _build/openal
+          cmake --install _build/openal
+
+      - name: Build mpg123
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p _src
+          curl -fsSL "https://mpg123.de/download/mpg123-${MPG123_VERSION}.tar.bz2" -o _src/mpg123.tar.bz2
+          tar -xjf _src/mpg123.tar.bz2 -C _src
+          cmake -S "_src/mpg123-${MPG123_VERSION}/ports/cmake" -B _build/mpg123 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-${ANDROID_API} \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$DEPS" \
+            -DBUILD_SHARED_LIBS=ON -DBUILD_PROGRAMS=OFF -DBUILD_LIBOUT123=OFF -DBUILD_LIBSYN123=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build _build/mpg123
+          cmake --install _build/mpg123
+
+      # ---------------------------------------------------------------- libreVC
+      - name: Create deps shim (imported targets for SDL2 / OpenAL / mpg123)
+        run: |
+          cat > "${{ github.workspace }}/_deps/shim.cmake" <<'CMAKE'
+          # Подставляет собранные из исходников либы вместо find_package()
+          function(revc_imported name file incdir)
+            add_library(${name} SHARED IMPORTED GLOBAL)
+            set_target_properties(${name} PROPERTIES
+              IMPORTED_LOCATION "${DEPS_PREFIX}/lib/${file}"
+              INTERFACE_INCLUDE_DIRECTORIES "${incdir}")
+          endfunction()
+          revc_imported(SDL2::SDL2 libSDL2.so "${DEPS_PREFIX}/include/SDL2")
+          revc_imported(OpenAL::OpenAL libopenal.so "${DEPS_PREFIX}/include")
+          revc_imported(MPG123::libmpg123 libmpg123.so "${DEPS_PREFIX}/include")
+          set(SDL2_FOUND TRUE)
+          CMAKE
+
+      - name: Configure libreVC
+        run: |
+          BT=$([ "${{ matrix.variant }}" = "debug" ] && echo Debug || echo Release)
+          cmake -S . -B _build/revc -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-${ANDROID_API} \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=$BT \
+            -DCMAKE_PROJECT_INCLUDE="${{ github.workspace }}/_deps/shim.cmake" \
+            -DDEPS_PREFIX="$DEPS" \
+            -DLIBRW_PLATFORM=GL3 -DLIBRW_GL3_GFXLIB=SDL2 \
+            -DREVC_AUDIO=OAL -DREVC_VENDORED_LIBRW=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Build libreVC
+        run: cmake --build _build/revc --parallel
+
+      - name: Collect jniLibs
+        run: |
+          OUT="out/jniLibs/${{ matrix.abi }}"
+          mkdir -p "$OUT"
+          # Java-лаунчер делает System.loadLibrary("revc") -> librevc.so
+          cp _build/revc/src/libreVC.so "$OUT/librevc.so"
+          cp "$DEPS/lib/libSDL2.so" "$DEPS/lib/libopenal.so" "$DEPS/lib/libmpg123.so" "$OUT/"
+          if [ "${{ matrix.variant }}" = "release" ]; then
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$OUT"/*.so
+          fi
+          ls -lh "$OUT"
+
+      - name: Upload jniLibs
+        uses: actions/upload-artifact@v4
+        with:
+          name: librevc-${{ matrix.abi }}-${{ matrix.variant }}
+          path: out/jniLibs
+          if-no-files-found: error
